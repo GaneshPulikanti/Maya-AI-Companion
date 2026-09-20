@@ -5,7 +5,14 @@ const ChatContext = createContext(null)
 
 export const ChatProvider = ({ children }) => {
   const { token, user } = useAuth()
-  const [sessions, setSessions] = useState([])
+  const [sessions, setSessions] = useState(() => {
+    try {
+      const stored = localStorage.getItem('cached_sessions')
+      return stored ? JSON.parse(stored) : []
+    } catch {
+      return []
+    }
+  })
   const [activeSessionId, _setActiveSessionId] = useState(null)
   const [messages, setMessages] = useState([])
   const [sessionsMessages, setSessionsMessages] = useState({})
@@ -100,7 +107,6 @@ export const ChatProvider = ({ children }) => {
       const targetPath = isGroup 
         ? `/group/${joinedSession.id}` 
         : (isShared ? `/share/${joinedSession.id}` : `/chat/${joinedSession.id}`)
-
       window.history.pushState({}, '', targetPath)
       return joinedSession
     } catch (error) {
@@ -116,6 +122,9 @@ export const ChatProvider = ({ children }) => {
     try {
       const response = await api.get('/api/chat/sessions')
       setSessions(response.data)
+      try {
+        localStorage.setItem('cached_sessions', JSON.stringify(response.data))
+      } catch (e) {}
       
       const pathParts = window.location.pathname.split('/')
       const isSharedOrGroup = pathParts[1] === 'share' || pathParts[1] === 'group'

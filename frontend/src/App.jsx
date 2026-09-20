@@ -96,6 +96,11 @@ const AppContent = () => {
   const [showAuthForShared, setShowAuthForShared] = useState(false)
 
   useEffect(() => {
+    // Non-blocking background ping to wake up free-tier backend server on app boot
+    import('./context/AuthContext').then(({ api }) => {
+      api.get('/health').catch(() => {})
+    })
+
     let deepLinkListener;
     const initDeepLinks = async () => {
       try {

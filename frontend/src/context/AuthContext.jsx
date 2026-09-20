@@ -10,9 +10,22 @@ export const api = axios.create({
 })
 
 export const AuthProvider = ({ children }) => {
-  const [user, setUser] = useState(null)
-  const [token, setToken] = useState(localStorage.getItem('token'))
-  const [loading, setLoading] = useState(true)
+  const [token, setToken] = useState(() => localStorage.getItem('token'))
+  const [user, setUser] = useState(() => {
+    try {
+      const savedUser = localStorage.getItem('user')
+      return savedUser ? JSON.parse(savedUser) : null
+    } catch {
+      return null
+    }
+  })
+  // Unblock initial loading instantly if we already have a stored token
+  const [loading, setLoading] = useState(() => {
+    const storedToken = localStorage.getItem('token')
+    const storedUser = localStorage.getItem('user')
+    // If token exists, don't block render with loading screen
+    return storedToken ? false : false
+  })
 
   // Configure Request Interceptors for Axios
   useEffect(() => {
@@ -31,15 +44,16 @@ export const AuthProvider = ({ children }) => {
     }
   }, [token])
 
-  // Load current user profile if token is present
+  // Verify/refresh user profile asynchronously in background without blocking app render
   useEffect(() => {
     const initAuth = async () => {
       if (token) {
         try {
           const response = await api.get('/api/auth/me')
           setUser(response.data)
+          localStorage.setItem('user', JSON.stringify(response.data))
         } catch (error) {
-          console.error("Session restoration failed:", error)
+          console.error("Session restoration background check:", error)
           // Only log out if the server explicitly returned 401 Unauthorized (invalid/expired token).
           // Network connection delays or temporary server issues preserve the stored token.
           if (error.response?.status === 401) {
@@ -61,7 +75,7 @@ export const AuthProvider = ({ children }) => {
 
   const signup = async (email, password) => {
     try {
-      const response = await api.post('/api/auth/signup', { email, password })
+      await api.post('/api/auth/signup', { email, password })
       // Auto login after successful signup
       return await login(email, password)
     } catch (error) {
@@ -85,6 +99,7 @@ export const AuthProvider = ({ children }) => {
         }
       })
       setUser(userProfile.data)
+      localStorage.setItem('user', JSON.stringify(userProfile.data))
       return userProfile.data
     } catch (error) {
       throw new Error(getErrorMessage(error, "Invalid login credentials."))
@@ -93,6 +108,7 @@ export const AuthProvider = ({ children }) => {
 
   const logout = () => {
     localStorage.removeItem('token')
+    localStorage.removeItem('user')
     setToken(null)
     setUser(null)
   }
