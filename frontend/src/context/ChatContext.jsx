@@ -32,9 +32,11 @@ export const ChatProvider = ({ children }) => {
   const isStreamingRef = useRef(isStreaming)
   isStreamingRef.current = isStreaming
 
-  // Prefetching sessions tracking ref
+  // Prefetching sessions & in-flight request guards so slow polls never pile up
   const prefetchingRef = useRef(new Set())
   const isInitializingRef = useRef(false)
+  const isFetchingSessionsRef = useRef(false)
+  const isFetchingMessagesRef = useRef(false)
   const contextAudioRef = useRef(null)
   // Tracks when we're promoting 'new' -> real session ID during sendMessage so
   // the activeSessionId useEffect doesn't wipe optimistic messages
@@ -115,10 +117,11 @@ export const ChatProvider = ({ children }) => {
     }
   }
 
-  // Fetch session listings
-  const fetchSessions = async () => {
-    if (!token) return
-    setLoadingSessions(true)
+  // Fetch session listings (guarded so overlapping polls cannot pile up)
+  const fetchSessions = async (isBackground = false) => {
+    if (!token || isFetchingSessionsRef.current) return
+    isFetchingSessionsRef.current = true
+    if (!isBackground) setLoadingSessions(true)
     try {
       const response = await api.get('/api/chat/sessions')
       setSessions(response.data)
@@ -187,14 +190,17 @@ export const ChatProvider = ({ children }) => {
     } catch (error) {
       console.error("Failed to load chat sessions:", error)
     } finally {
-      setLoadingSessions(false)
+      isFetchingSessionsRef.current = false
+      if (!isBackground) setLoadingSessions(false)
     }
   }
 
 
-  // Load active session messages
+  // Load active session messages (background polls are guarded against overlap)
   const fetchMessages = async (sessionId, isBackground = false) => {
     if (!token || !sessionId || sessionId === 'new') return
+    if (isBackground && isFetchingMessagesRef.current) return
+    isFetchingMessagesRef.current = true
     if (!isBackground) setLoadingMessages(true)
     try {
       const response = await api.get(`/api/chat/sessions/${sessionId}/messages?t=${Date.now()}`)
@@ -274,6 +280,7 @@ export const ChatProvider = ({ children }) => {
     } catch (error) {
       console.error("Failed to load message history:", error)
     } finally {
+      isFetchingMessagesRef.current = false
       if (!isBackground) setLoadingMessages(false)
     }
   }
@@ -296,14 +303,15 @@ export const ChatProvider = ({ children }) => {
     }
   }, [activeSessionId])
 
-  // Background polling for active session to keep chats in sync
+  // Background polling for active session to keep chats in sync (paused when tab is hidden)
   useEffect(() => {
     let intervalId;
-    if (activeSessionId && !isStreaming && !showSharedViewOnly) {
+    if (activeSessionId && activeSessionId !== 'new' && !isStreaming && !showSharedViewOnly) {
       const activeSess = sessions.find(s => s.id === activeSessionId)
       const isGroup = activeSess?.title?.toLowerCase().includes('group')
-      const intervalDelay = isGroup ? 1000 : 2000
+      const intervalDelay = isGroup ? 2500 : 5000
       intervalId = setInterval(() => {
+        if (document.hidden) return
         fetchMessages(activeSessionId, true)
       }, intervalDelay)
     }
@@ -311,22 +319,31 @@ export const ChatProvider = ({ children }) => {
       if (intervalId) clearInterval(intervalId)
     }
   }, [activeSessionId, isStreaming, showSharedViewOnly, sessions])
-  // Background polling for sessions list to keep sidebar sorting in sync
+  // Background polling for sessions list to keep sidebar sorting in sync (paused when tab is hidden)
   useEffect(() => {
     let intervalId;
     if (token && !isStreaming) {
       intervalId = setInterval(() => {
-        fetchSessions()
-      }, 3000)
+        if (document.hidden) return
+        fetchSessions(true)
+      }, 10000)
     }
     return () => {
       if (intervalId) clearInterval(intervalId)
     }
   }, [token, isStreaming])
-  // Reload sessions on auth
+  // Reload sessions on auth — open fresh composer immediately after login without waiting for network
   useEffect(() => {
     if (token) {
-      fetchSessions()
+      const justLoggedIn = sessionStorage.getItem('just_logged_in') === 'true'
+      const pathParts = window.location.pathname.split('/')
+      const isSharedOrGroup = pathParts[1] === 'share' || pathParts[1] === 'group'
+      if (justLoggedIn && !isSharedOrGroup && !sessionStorage.getItem('join_shared_session_id') && !sessionStorage.getItem('continue_shared_session_id')) {
+        sessionStorage.removeItem('just_logged_in')
+        _setActiveSessionId('new')
+        setMessages([])
+      }
+      fetchSessions(true)
     } else {
       setSessions([])
       _setActiveSessionId(null)

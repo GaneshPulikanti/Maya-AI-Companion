@@ -1,10 +1,12 @@
 import json
 import logging
+import re
 import uuid
+from datetime import datetime, timezone
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select, update
+from sqlalchemy import select, update, delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, SessionLocal
@@ -148,98 +150,54 @@ async def join_shared_session(
     return shared_session
 
 
-@router.get("/sessions", response_model=List[ChatSessionResponse])
-async def list_sessions(
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+_title_generation_in_flight = set()
+
+
+async def _background_session_maintenance(
+    empty_session_ids: List[uuid.UUID],
+    generic_session_ids: List[uuid.UUID]
 ):
     """
-    Retrieves all chat sessions for the authenticated user, sorted by most recently updated.
-    Auto-corrects any historical default titles using their first user message.
-    Cleans up empty chat sessions that are uninitialized and older than 30 seconds.
+    Performs non-critical cleanup (deleting stale empty sessions) and LLM-based
+    auto-titling in the background so GET /api/chat/sessions returns immediately.
     """
-    from datetime import datetime, timezone
-    from sqlalchemy import func
-    
-    # 1. Fetch all raw sessions for the user to evaluate them
-    stmt = select(ChatSession).where(
-        (ChatSession.user_id == current_user.id) |
-        (ChatSession.id.in_(
-            select(JoinedSession.session_id).where(JoinedSession.user_id == current_user.id)
-        ))
-    )
-    result = await db.execute(stmt)
-    sessions = result.scalars().all()
-    
-    now = datetime.now(timezone.utc)
-    any_deleted = False
-    
-    # 2. Get message count for all user's sessions in a single query to identify empty ones
-    session_ids = [s.id for s in sessions]
-    msg_counts = {}
-    if session_ids:
-        count_stmt = select(ChatMessage.session_id, func.count(ChatMessage.id)).where(
-            ChatMessage.session_id.in_(session_ids)
-        ).group_by(ChatMessage.session_id)
-        count_res = await db.execute(count_stmt)
-        msg_counts = {r[0]: r[1] for r in count_res.all()}
-        
-    for session in sessions:
-        msg_count = msg_counts.get(session.id, 0)
-        if msg_count == 0:
-            created_at = session.created_at
-            if created_at.tzinfo is None:
-                now_comp = datetime.utcnow()
-            else:
-                now_comp = datetime.now(timezone.utc)
-                
-            age_seconds = (now_comp - created_at).total_seconds()
-            if age_seconds > 30:
-                await db.delete(session)
-                any_deleted = True
-                
-    if any_deleted:
-        await db.commit()
-        
-    # 3. Retrieve remaining sessions sorted by most recently updated
-    stmt = select(ChatSession).where(
-        (ChatSession.user_id == current_user.id) |
-        (ChatSession.id.in_(
-            select(JoinedSession.session_id).where(JoinedSession.user_id == current_user.id)
-        ))
-    ).order_by(ChatSession.updated_at.desc())
-    result = await db.execute(stmt)
-    sessions = result.scalars().all()
-    
-    any_updated = False
-    for session in sessions:
-        title_val = session.title.strip() if session.title else ""
-        is_generic = (
-            not title_val or 
-            title_val in ("", "New Conversation", "Conversation", "Empty Chat", "New Chat") or
-            title_val.startswith("Mixed:") or
-            title_val.startswith("Mixed-") or
-            "mixed-hey" in title_val.lower() or
-            "mixed:" in title_val.lower()
-        )
-        if is_generic:
-            # Fetch the first user message for this session
-            msg_stmt = select(ChatMessage).where(
-                ChatMessage.session_id == session.id,
-                ChatMessage.role == "user"
-            ).order_by(ChatMessage.created_at.asc()).limit(1)
-            msg_res = await db.execute(msg_stmt)
-            first_msg = msg_res.scalar_one_or_none()
-            
-            if first_msg:
+    if empty_session_ids:
+        try:
+            async with SessionLocal() as bg_db:
+                await bg_db.execute(
+                    delete(ChatSession).where(ChatSession.id.in_(empty_session_ids))
+                )
+                await bg_db.commit()
+        except Exception as e:
+            logger.warning(f"Background empty-session cleanup failed: {str(e)}")
+
+    for sid in generic_session_ids:
+        if sid in _title_generation_in_flight:
+            continue
+        _title_generation_in_flight.add(sid)
+        try:
+            async with SessionLocal() as bg_db:
+                sess_res = await bg_db.execute(select(ChatSession).where(ChatSession.id == sid))
+                session = sess_res.scalar_one_or_none()
+                if not session:
+                    continue
+
+                msg_stmt = select(ChatMessage).where(
+                    ChatMessage.session_id == session.id,
+                    ChatMessage.role == "user"
+                ).order_by(ChatMessage.created_at.asc()).limit(1)
+                msg_res = await bg_db.execute(msg_stmt)
+                first_msg = msg_res.scalar_one_or_none()
+                if not first_msg:
+                    continue
+
                 content_preview = first_msg.content.strip()
                 clean_content = get_clean_message_content(content_preview)
                 if clean_content.startswith("[Reply to:"):
                     end_idx = clean_content.find("]")
                     if end_idx != -1:
-                        clean_content = clean_content[end_idx+1:].strip()
-                
-                import re
+                        clean_content = clean_content[end_idx + 1:].strip()
+
                 img_match = re.match(r"^\[Look at this image:\s*(.*?)\]\s*(.*)$", clean_content, re.DOTALL)
                 file_match = re.match(r"^\[Look at this file:\s*(.*?)\]\s*(.*)$", clean_content, re.DOTALL)
                 if img_match:
@@ -249,11 +207,10 @@ async def list_sessions(
                     if "|" in inner:
                         parts = inner.split("|")
                         explanation = parts[1] if len(parts) > 1 else parts[0]
-                    
                     if user_text:
-                        session.title = await llm_service.generate_conversation_title(user_text)
+                        new_title = await llm_service.generate_conversation_title(user_text)
                     else:
-                        session.title = await llm_service.generate_conversation_title(f"Image: {explanation}")
+                        new_title = await llm_service.generate_conversation_title(f"Image: {explanation}")
                 elif file_match:
                     inner = file_match.group(1)
                     user_text = file_match.group(2).strip()
@@ -263,33 +220,96 @@ async def list_sessions(
                         if len(parts) >= 2:
                             file_name = parts[1]
                     if user_text:
-                        session.title = await llm_service.generate_conversation_title(user_text)
+                        new_title = await llm_service.generate_conversation_title(user_text)
                     else:
-                        session.title = f"File: {file_name}"[:50]
+                        new_title = f"File: {file_name}"[:50]
                 elif clean_content.startswith("[Uploaded Document:"):
                     try:
                         parts = clean_content.split("Uploaded Document:")
                         filename = parts[1].strip(" ]")
-                        session.title = f"Doc: {filename}"[:50]
+                        new_title = f"Doc: {filename}"[:50]
                     except Exception:
-                        session.title = "Document Upload"
+                        new_title = "Document Upload"
                 else:
-                    session.title = await llm_service.generate_conversation_title(clean_content)
-                
-                db.add(session)
-                any_updated = True
-                
-    if any_updated:
-        await db.commit()
-        # Re-fetch sessions to make sure we return updated titles and correct sorting
-        stmt = select(ChatSession).where(
-            (ChatSession.user_id == current_user.id) |
-            (ChatSession.id.in_(
-                select(JoinedSession.session_id).where(JoinedSession.user_id == current_user.id)
-            ))
-        ).order_by(ChatSession.updated_at.desc())
-        result = await db.execute(stmt)
-        sessions = result.scalars().all()
+                    new_title = await llm_service.generate_conversation_title(clean_content)
+
+                if new_title:
+                    session.title = new_title
+                    bg_db.add(session)
+                    await bg_db.commit()
+        except Exception as e:
+            logger.warning(f"Background title generation failed for session {sid}: {str(e)}")
+        finally:
+            _title_generation_in_flight.discard(sid)
+
+
+@router.get("/sessions", response_model=List[ChatSessionResponse])
+async def list_sessions(
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Retrieves all chat sessions for the authenticated user, sorted by most recently updated.
+    Stale empty-session cleanup and LLM auto-titling run asynchronously in the background
+    so the response returns immediately after login.
+    """
+    # 1. Fetch all sessions once, already ordered by updated_at desc
+    stmt = select(ChatSession).where(
+        (ChatSession.user_id == current_user.id) |
+        (ChatSession.id.in_(
+            select(JoinedSession.session_id).where(JoinedSession.user_id == current_user.id)
+        ))
+    ).order_by(ChatSession.updated_at.desc())
+    result = await db.execute(stmt)
+    all_sessions = result.scalars().all()
+
+    # 2. Get message counts in a single query
+    session_ids = [s.id for s in all_sessions]
+    msg_counts = {}
+    if session_ids:
+        count_stmt = select(ChatMessage.session_id, func.count(ChatMessage.id)).where(
+            ChatMessage.session_id.in_(session_ids)
+        ).group_by(ChatMessage.session_id)
+        count_res = await db.execute(count_stmt)
+        msg_counts = {r[0]: r[1] for r in count_res.all()}
+
+    now_utc = datetime.now(timezone.utc)
+    now_naive = datetime.utcnow()
+    sessions = []
+    empty_session_ids = []
+    generic_session_ids = []
+
+    for session in all_sessions:
+        msg_count = msg_counts.get(session.id, 0)
+        if msg_count == 0:
+            created_at = session.created_at
+            now_comp = now_naive if created_at.tzinfo is None else now_utc
+            age_seconds = (now_comp - created_at).total_seconds()
+            if age_seconds > 30:
+                empty_session_ids.append(session.id)
+                continue
+        else:
+            title_val = session.title.strip() if session.title else ""
+            is_generic = (
+                not title_val or
+                title_val in ("", "New Conversation", "Conversation", "Empty Chat", "New Chat") or
+                title_val.startswith("Mixed:") or
+                title_val.startswith("Mixed-") or
+                "mixed-hey" in title_val.lower() or
+                "mixed:" in title_val.lower()
+            )
+            if is_generic and session.id not in _title_generation_in_flight:
+                generic_session_ids.append(session.id)
+
+        sessions.append(session)
+
+    if empty_session_ids or generic_session_ids:
+        background_tasks.add_task(
+            _background_session_maintenance,
+            empty_session_ids,
+            generic_session_ids
+        )
         
     # Pre-fetch all user emails and joined participants in bulk to avoid N+1 queries
     session_ids = [s.id for s in sessions]

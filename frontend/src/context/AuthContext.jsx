@@ -1,4 +1,4 @@
-import React, { createContext, useState, useEffect, useContext } from 'react'
+import React, { createContext, useState, useEffect, useContext, useRef } from 'react'
 import axios from 'axios'
 
 const AuthContext = createContext(null)
@@ -19,13 +19,10 @@ export const AuthProvider = ({ children }) => {
       return null
     }
   })
+  // Avoid firing a redundant /api/auth/me right after login() already populated user
+  const skipNextProfileFetchRef = useRef(false)
   // Unblock initial loading instantly if we already have a stored token
-  const [loading, setLoading] = useState(() => {
-    const storedToken = localStorage.getItem('token')
-    const storedUser = localStorage.getItem('user')
-    // If token exists, don't block render with loading screen
-    return storedToken ? false : false
-  })
+  const [loading, setLoading] = useState(false)
 
   // Configure Request Interceptors for Axios
   useEffect(() => {
@@ -46,6 +43,10 @@ export const AuthProvider = ({ children }) => {
 
   // Verify/refresh user profile asynchronously in background without blocking app render
   useEffect(() => {
+    if (skipNextProfileFetchRef.current) {
+      skipNextProfileFetchRef.current = false
+      return
+    }
     const initAuth = async () => {
       if (token) {
         try {
@@ -87,20 +88,26 @@ export const AuthProvider = ({ children }) => {
     try {
       const response = await api.post('/api/auth/login', { email, password })
 
-      const { access_token } = response.data
+      const { access_token, user: returnedUser } = response.data
       localStorage.setItem('token', access_token)
       sessionStorage.setItem('just_logged_in', 'true')
+
+      // Prefer the user returned directly by /login to skip the extra /api/auth/me round-trip
+      let profile = returnedUser
+      if (!profile) {
+        const userProfile = await api.get('/api/auth/me', {
+          headers: {
+            Authorization: `Bearer ${access_token}`
+          }
+        })
+        profile = userProfile.data
+      }
+
+      skipNextProfileFetchRef.current = true
+      localStorage.setItem('user', JSON.stringify(profile))
       setToken(access_token)
-      
-      // Fetch user profile
-      const userProfile = await api.get('/api/auth/me', {
-        headers: {
-          Authorization: `Bearer ${access_token}`
-        }
-      })
-      setUser(userProfile.data)
-      localStorage.setItem('user', JSON.stringify(userProfile.data))
-      return userProfile.data
+      setUser(profile)
+      return profile
     } catch (error) {
       throw new Error(getErrorMessage(error, "Invalid login credentials."))
     }
@@ -109,6 +116,7 @@ export const AuthProvider = ({ children }) => {
   const logout = () => {
     localStorage.removeItem('token')
     localStorage.removeItem('user')
+    localStorage.removeItem('cached_sessions')
     setToken(null)
     setUser(null)
   }

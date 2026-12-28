@@ -13,15 +13,23 @@ class VectorService:
     """
     def __init__(self):
         self.db_path = settings.CHROMA_DB_PATH
-        logger.info(f"Initializing ChromaDB connection at persistent path: {self.db_path}")
-        
-        try:
-            # Initialize persistent disk client
-            self.client = chromadb.PersistentClient(path=self.db_path)
-            logger.info("✓ ChromaDB connection established successfully.")
-        except Exception as e:
-            logger.critical(f"Failed to initialize ChromaDB Persistent Client: {str(e)}")
-            raise e
+        self._client = None
+
+    @property
+    def client(self):
+        """
+        Lazily initializes the persistent ChromaDB client on first access so
+        server startup and auth endpoints aren't slowed down by vector DB init.
+        """
+        if self._client is None:
+            logger.info(f"Initializing ChromaDB connection at persistent path: {self.db_path}")
+            try:
+                self._client = chromadb.PersistentClient(path=self.db_path)
+                logger.info("✓ ChromaDB connection established successfully.")
+            except Exception as e:
+                logger.critical(f"Failed to initialize ChromaDB Persistent Client: {str(e)}")
+                raise e
+        return self._client
 
     def _get_or_create_collection(self, collection_name: str):
         """

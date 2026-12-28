@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import { useAuth } from '../context/AuthContext'
 import { Heart, Mail, Lock, AlertCircle, ArrowRight } from 'lucide-react'
 
@@ -9,6 +9,16 @@ export default function Auth() {
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [slowHint, setSlowHint] = useState(false)
+
+  useEffect(() => {
+    if (!loading) {
+      setSlowHint(false)
+      return
+    }
+    const timer = setTimeout(() => setSlowHint(true), 3000)
+    return () => clearTimeout(timer)
+  }, [loading])
 
   const handleSubmit = async (e) => {
     e.preventDefault()
@@ -123,7 +133,7 @@ export default function Auth() {
             {loading ? (
               <span className="flex items-center gap-2">
                 <span className="w-4 h-4 border-2 border-butter-100 border-t-transparent rounded-full animate-spin" />
-                Processing...
+                {slowHint ? "Waking up server..." : "Signing in..."}
               </span>
             ) : (
               <>

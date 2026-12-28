@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 # pyrefly: ignore [missing-import]
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -83,8 +84,8 @@ async def signup(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
             detail="A user with this email address is already registered."
         )
     
-    # Hash password and save new user
-    hashed_pwd = get_password_hash(user_data.password)
+    # Hash password off the event loop and save new user
+    hashed_pwd = await asyncio.to_thread(get_password_hash, user_data.password)
     new_user = User(
         email=user_data.email,
         hashed_password=hashed_pwd
@@ -107,17 +108,20 @@ async def login(credentials: UserLogin, db: AsyncSession = Depends(get_db)):
     result = await db.execute(stmt)
     user = result.scalar_one_or_none()
     
-    # Verify password hash
-    if not user or not verify_password(credentials.password, user.hashed_password):
+    # Verify password hash off the event loop so bcrypt doesn't stall concurrent requests
+    is_valid = user is not None and await asyncio.to_thread(
+        verify_password, credentials.password, user.hashed_password
+    )
+    if not is_valid:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password.",
             headers={"WWW-Authenticate": "Bearer"}
         )
     
-    # Generate access token
+    # Generate access token and return user profile alongside it to avoid an extra /me round-trip
     access_token = create_access_token(subject=user.id)
-    return Token(access_token=access_token)
+    return Token(access_token=access_token, user=user)
 
 
 @router.get("/me", response_model=UserResponse)

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import { App as CapApp } from '@capacitor/app'
-import { AuthProvider, useAuth } from './context/AuthContext'
+import { AuthProvider, useAuth, api } from './context/AuthContext'
 import { ChatProvider, useChat } from './context/ChatContext'
 import Auth from './pages/Auth'
 import Sidebar from './components/Sidebar'
@@ -97,9 +97,7 @@ const AppContent = () => {
 
   useEffect(() => {
     // Non-blocking background ping to wake up free-tier backend server on app boot
-    import('./context/AuthContext').then(({ api }) => {
-      api.get('/health').catch(() => {})
-    })
+    api.get('/health').catch(() => {})
 
     let deepLinkListener;
     const initDeepLinks = async () => {
