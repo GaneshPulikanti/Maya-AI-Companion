@@ -1,7 +1,18 @@
-# Environments
+# Environments & Secrets
 .env
 .env.*
 !.env.example
+
+# Android Signing & Release Artifacts
+*.jks
+*.keystore
+keystore.properties
+*.apk
+*.aab
+
+# IDE & Editors
+.idea/
+.vscode/
 
 # Node
 node_modules/
@@ -19,10 +30,12 @@ venv/
 env/
 .venv/
 
-# Databases & Large Files
+# Databases, Uploads & Vector Store
 *.sqlite3
-backend/app/vector_db/chroma_db/
 *.db
+backend/app/vector_db/
+backend/app/uploads/
+backend/static/uploads/
 
 # OS
 .DS_Store

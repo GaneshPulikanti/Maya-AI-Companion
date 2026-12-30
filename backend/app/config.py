@@ -72,7 +72,7 @@ class Settings(BaseSettings):
             # Parse user and password by first ':' in credentials
             if ":" in creds_part:
                 user, password = creds_part.split(":", 1)
-                # URL encode password to handle special characters (e.g. Princegani@123 -> Princegani%40123)
+                # URL encode password to handle special characters (e.g. p@ssword -> p%40ssword)
                 # We use safe="" to ensure '@', '/', and ':' are fully encoded
                 quoted_password = urllib.parse.quote_plus(password)
                 creds_part = f"{user}:{quoted_password}"
